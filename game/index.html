@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ring Runner — Canyon Courier</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b1026;overflow:hidden;
+    font-family:"Trebuchet MS",Verdana,system-ui,sans-serif}
+  #wrap{position:fixed;inset:0;display:grid;place-items:center;
+    background:radial-gradient(120% 120% at 50% 20%,#1d2a5e,#070b1e)}
+  canvas{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;
+    box-shadow:0 24px 80px rgba(0,0,0,.55);border-radius:6px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+/* Ring Runner — Canyon Courier.
+   A chase-view flight game: thread the glowing courier rings strung down
+   a river canyon, dodge the rock spires and barrage balloons, and keep
+   the little red plane in one piece. Keyboard, mouse and touch all fly. */
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 720, HORIZON = 300;
+const params = new URLSearchParams(location.search);
+const SHOT = params.get("shot") || "";
+
+/* deterministic rng so screenshots and replays are stable */
+let seed = (parseInt(params.get("seed") || "7", 10) >>> 0) || 7;
+function rnd() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+
+/* ---------------- state ---------------- */
+const S = {
+  mode: "title",            // title | play | over | win
+  t: 0, dist: 0, score: 0, rings: 0, ringGoal: 18, hull: 3,
+  level: 1, msg: "", msgT: 0, shake: 0, flash: 0, paused: false,
+  wind: 0, windT: 0, roll: 0, rollT: 0, best: 0,
+};
+try { S.best = +localStorage.getItem("ringrunner-best") || 0; } catch (e) {}
+const plane = { x: 0, y: 0.45, vx: 0, vy: 0, bank: 0, pitch: 0, speed: 1 };
+const keys = {};
+let pointer = null;         // {x,y} in canvas coords while steering
+let objects = [];           // rings, spires, balloons, clouds, birds
+let particles = [];
+let spawnZ = 0;
+
+function reset() {
+  S.mode = "play"; S.t = 0; S.dist = 0; S.score = 0; S.rings = 0;
+  S.hull = 3; S.level = 1; S.msg = "Thread the rings!"; S.msgT = 2.4;
+  S.shake = 0; S.flash = 0; S.paused = false; S.roll = 0; S.rollT = 0;
+  plane.x = 0; plane.y = 0.45; plane.vx = 0; plane.vy = 0;
+  plane.bank = 0; plane.pitch = 0; plane.speed = 1;
+  objects = []; particles = []; spawnZ = 26;
+  for (let i = 0; i < 9; i++) spawnObject(30 + i * 26);
+  for (let i = 0; i < 14; i++) spawnCloud(20 + i * 18);
+}
+function spawnObject(z) {
+  const r = rnd();
+  if (r < 0.58) {
+    objects.push({ kind: "ring", z, x: (rnd() * 2 - 1) * 2.6,
+                   y: 0.18 + rnd() * 0.68, r: 0.62, passed: false, spin: rnd() * 6 });
+  } else if (r < 0.82) {
+    objects.push({ kind: "spire", z, x: (rnd() * 2 - 1) * 3.4,
+                   y: 0, h: 0.35 + rnd() * 0.55, passed: false, wob: rnd() * 6 });
+  } else {
+    objects.push({ kind: "balloon", z, x: (rnd() * 2 - 1) * 3.0,
+                   y: 0.3 + rnd() * 0.6, r: 0.34, passed: false, wob: rnd() * 6 });
+  }
+}
+function spawnCloud(z) {
+  objects.push({ kind: "cloud", z, x: (rnd() * 2 - 1) * 7,
+                 y: 0.75 + rnd() * 0.7, r: 0.8 + rnd() * 1.3, passed: true });
+}
+
+/* ---------------- audio: tiny synth engine + chimes ---------------- */
+let AC = null, engineOsc = null, engineGain = null, muted = false;
+function audio() {
+  if (AC || SHOT) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    engineOsc = AC.createOscillator(); engineOsc.type = "sawtooth";
+    const f = AC.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 420;
+    engineGain = AC.createGain(); engineGain.gain.value = 0.0;
+    engineOsc.connect(f).connect(engineGain).connect(AC.destination);
+    engineOsc.start();
+  } catch (e) { AC = null; }
+}
+function beep(freq, dur, type, vol, slide) {
+  if (!AC || muted) return;
+  const o = AC.createOscillator(), g = AC.createGain(), t = AC.currentTime;
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
+  if (slide) o.frequency.exponentialRampToValueAtTime(slide, t + dur);
+  g.gain.setValueAtTime(vol || 0.12, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur);
+}
+
+/* ---------------- input ---------------- */
+addEventListener("keydown", e => {
+  keys[e.key.toLowerCase()] = true;
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(e.key.toLowerCase()))
+    e.preventDefault();
+  audio();
+  if (e.key === "Enter" && S.mode !== "play") reset();
+  if (e.key.toLowerCase() === "r" && S.mode === "play") reset();
+  if (e.key.toLowerCase() === "p") S.paused = !S.paused;
+  if (e.key.toLowerCase() === "m") muted = !muted;
+  if (e.key === " " && S.mode === "play" && S.rollT <= 0) {
+    S.rollT = 0.65; beep(300, 0.5, "triangle", 0.08, 900);
+  }
+});
+addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
+function toCanvas(e) {
+  const r = cv.getBoundingClientRect();
+  const p = e.touches ? e.touches[0] : e;
+  return { x: (p.clientX - r.left) * W / r.width,
+           y: (p.clientY - r.top) * H / r.height };
+}
+cv.addEventListener("pointerdown", e => { audio(); pointer = toCanvas(e);
+  if (S.mode !== "play") reset(); });
+cv.addEventListener("pointermove", e => { if (pointer) pointer = toCanvas(e); });
+addEventListener("pointerup", () => { pointer = null; });
+
+/* ---------------- simulation ---------------- */
+function burst(x, y, n, color, spread) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd() * Math.PI * 2, v = (0.3 + rnd()) * (spread || 160);
+    particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40,
+                     life: 0.7 + rnd() * 0.6, color, r: 2 + rnd() * 4 });
+  }
+}
+function say(text) { S.msg = text; S.msgT = 2.2; }
+
+function step(dt) {
+  S.t += dt;
+  if (S.msgT > 0) S.msgT -= dt;
+  if (S.flash > 0) S.flash -= dt * 2.2;
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 26);
+  for (const p of particles) {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt; p.life -= dt;
+  }
+  particles = particles.filter(p => p.life > 0);
+  if (S.mode !== "play" || S.paused) return;
+
+  /* steering: keys give acceleration, pointer gives a target */
+  const ax = (keys.arrowright || keys.d ? 1 : 0) - (keys.arrowleft || keys.a ? 1 : 0);
+  const ay = (keys.arrowup || keys.w ? 1 : 0) - (keys.arrowdown || keys.s ? 1 : 0);
+  if (pointer) {
+    const tx = clamp((pointer.x / W - 0.5) * 6.4, -3.4, 3.4);
+    const ty = clamp(1 - pointer.y / H, 0.04, 0.96);
+    plane.vx += clamp((tx - plane.x) * 3.2 - plane.vx, -1, 1) * dt * 7;
+    plane.vy += clamp((ty - plane.y) * 3.2 - plane.vy, -1, 1) * dt * 7;
+  } else {
+    plane.vx += ax * dt * 6.5;
+    plane.vy += ay * dt * 3.4;
+  }
+  /* canyon wind gusts shove the plane sideways */
+  S.windT -= dt;
+  if (S.windT <= 0) { S.windT = 3 + rnd() * 4; S.wind = (rnd() * 2 - 1) * 0.55;
+    if (Math.abs(S.wind) > 0.38) say(S.wind > 0 ? "Wind gust →" : "← Wind gust"); }
+  plane.vx += S.wind * dt * 0.9;
+  plane.vx *= Math.pow(0.12, dt); plane.vy *= Math.pow(0.08, dt);
+  plane.x = clamp(plane.x + plane.vx * dt, -3.6, 3.6);
+  plane.y = clamp(plane.y + plane.vy * dt, 0.03, 0.98);
+  plane.bank = lerp(plane.bank, clamp(-plane.vx * 0.42, -1.05, 1.05), dt * 7);
+  plane.pitch = lerp(plane.pitch, clamp(plane.vy * 0.5, -0.5, 0.5), dt * 7);
+  if (S.rollT > 0) { S.rollT -= dt; S.roll = (1 - S.rollT / 0.65) * Math.PI * 2; }
+  else S.roll = 0;
+
+  const boost = keys.shift ? 1.45 : 1;
+  plane.speed = lerp(plane.speed, (1 + S.level * 0.09) * boost, dt * 2);
+  const dz = dt * 17 * plane.speed;
+  S.dist += dz;
+  S.score += dt * 6 * plane.speed;
+  if (engineOsc && !muted) {
+    engineOsc.frequency.value = 62 + plane.speed * 34;
+    engineGain.gain.value = 0.028;
+  } else if (engineGain) engineGain.gain.value = 0;
+
+  spawnZ -= dz;
+  while (spawnZ <= 0) { spawnObject(235); spawnZ += 24 - Math.min(9, S.level); }
+  if (rnd() < dt * 0.5) spawnCloud(235);
+
+  for (const o of objects) {
+    o.z -= dz;
+    if (o.kind === "cloud" || o.passed || o.z > 1.2 || o.z < -2) continue;
+    o.passed = true;
+    const dx = Math.abs(o.x - plane.x), dy = Math.abs(o.y - plane.y);
+    if (o.kind === "ring") {
+      if (dx < o.r && dy < o.r * 0.78) {
+        S.rings++; S.score += 150 + S.level * 10;
+        const c = project(o.x, o.y, 6);
+        burst(c.x, c.y, 26, "#ffd166", 220);
+        beep(880, 0.16, "sine", 0.14, 1320); beep(1320, 0.22, "sine", 0.08);
+        say("Ring " + S.rings + " / " + S.ringGoal + "  +150");
+        if (S.rings % 6 === 0) { S.level++; say("Level " + S.level + " — faster!"); }
+        if (S.rings >= S.ringGoal) finish(true);
+      } else {
+        say("Missed a ring"); beep(220, 0.2, "triangle", 0.07, 160);
+      }
+    } else {
+      const hit = o.kind === "spire"
+        ? dx < 0.42 && plane.y < o.h
+        : dx < o.r && dy < o.r * 0.8;
+      if (hit && S.rollT <= 0) {
+        S.hull--; S.shake = 16; S.flash = 0.8;
+        const c = project(o.x, o.y || o.h / 2, 6);
+        burst(c.x, c.y, 34, "#ff6b5e", 280);
+        beep(140, 0.4, "sawtooth", 0.16, 55);
+        say(S.hull > 0 ? "Hull hit! " + S.hull + " left" : "Going down!");
+        if (S.hull <= 0) finish(false);
+      } else if (hit) {
+        S.score += 60; say("Barrel-roll dodge! +60");
+      } else {
+        S.score += 15;
+      }
+    }
+  }
+  objects = objects.filter(o => o.z > -14);
+}
+function finish(won) {
+  S.mode = won ? "win" : "over";
+  S.score = Math.floor(S.score) + (won ? S.hull * 250 : 0);
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("ringrunner-best", S.best); } catch (e) {}
+  }
+  if (engineGain) engineGain.gain.value = 0;
+  beep(won ? 660 : 196, 0.7, "triangle", 0.14, won ? 990 : 98);
+}
+
+/* project world (x sideways, y 0..1 altitude, z ahead) to screen */
+function project(x, y, z) {
+  const s = 2600 / (Math.max(2, z) + 18);
+  return {
+    x: W / 2 + (x - plane.x * 0.55) * s,
+    /* altitude is a 0..1 band, so its screen scale is far larger than x's:
+       the ground (y=0) rushes off the bottom as z closes, rings at the
+       plane's own height meet it near screen centre */
+    y: HORIZON + (0.66 - y - plane.y * 0.1) * s * 13.0,
+    s,
+  };
+}
+
+/* ---------------- drawing ---------------- */
+function sky() {
+  const day = 0.5 + 0.5 * Math.sin(S.dist * 0.0016);
+  const g = ctx.createLinearGradient(0, 0, 0, HORIZON + 60);
+  g.addColorStop(0, day > 0.5 ? "#2b6cb0" : "#3b3f7a");
+  g.addColorStop(0.62, day > 0.5 ? "#7ec8e3" : "#c97b84");
+  g.addColorStop(1, "#f6d8a8");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, HORIZON + 60);
+  /* sun with halo */
+  const sx = 1010 - plane.x * 26, sy = 108 + (1 - day) * 90;
+  const halo = ctx.createRadialGradient(sx, sy, 8, sx, sy, 150);
+  halo.addColorStop(0, "rgba(255,236,170,.95)");
+  halo.addColorStop(0.25, "rgba(255,214,120,.55)");
+  halo.addColorStop(1, "rgba(255,214,120,0)");
+  ctx.fillStyle = halo; ctx.fillRect(sx - 160, sy - 160, 320, 320);
+  ctx.fillStyle = "#fff3c4";
+  ctx.beginPath(); ctx.arc(sx, sy, 34, 0, 7); ctx.fill();
+  /* distant mesa silhouettes, two parallax layers */
+  for (const [base, amp, col, par] of [
+      [HORIZON - 6, 74, "rgba(122,84,110,.75)", 14],
+      [HORIZON + 4, 46, "rgba(94,58,78,.9)", 30]]) {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(0, base);
+    for (let x = 0; x <= W; x += 64) {
+      const n = Math.sin((x + S.dist * par) * 0.008) *
+                Math.sin((x - S.dist * par) * 0.0031);
+      ctx.lineTo(x, base - amp * (0.45 + 0.55 * Math.abs(n)));
+      ctx.lineTo(x + 32, base - amp * (0.45 + 0.55 * Math.abs(n)));
+    }
+    ctx.lineTo(W, base); ctx.closePath(); ctx.fill();
+  }
+}
+function ground() {
+  const g = ctx.createLinearGradient(0, HORIZON, 0, H);
+  g.addColorStop(0, "#c98a5a"); g.addColorStop(0.4, "#a96a44");
+  g.addColorStop(1, "#6e4230");
+  ctx.fillStyle = g; ctx.fillRect(0, HORIZON, W, H - HORIZON);
+  /* canyon walls: two converging rock faces framing the valley floor */
+  const cx = W / 2 - plane.x * 34;
+  for (const side of [-1, 1]) {
+    const edge = side < 0 ? 0 : W;
+    const lipTop = cx + side * 205, lipBot = cx + side * 470;
+    const g = ctx.createLinearGradient(edge, HORIZON, lipBot, H);
+    g.addColorStop(0, side < 0 ? "#8a543a" : "#96604a");
+    g.addColorStop(1, side < 0 ? "#5d3a2c" : "#6e4230");
+    ctx.fillStyle = g; ctx.beginPath();
+    ctx.moveTo(edge, HORIZON - 6);
+    ctx.lineTo(lipTop, HORIZON + 6);
+    ctx.lineTo(lipBot, H);
+    ctx.lineTo(edge, H);
+    ctx.closePath(); ctx.fill();
+    /* strata bands sweeping down each wall toward the vanishing point */
+    for (let k = 1; k < 6; k++) {
+      const t = k / 6;
+      ctx.strokeStyle = k % 2 ? "rgba(255,205,150,.30)" : "rgba(70,40,26,.35)";
+      ctx.lineWidth = 2 + t * 5;
+      ctx.beginPath();
+      ctx.moveTo(edge, HORIZON + t * (H - HORIZON) * 0.92);
+      ctx.lineTo(lerp(lipTop, lipBot, t), HORIZON + 6 + t * (H - HORIZON - 6));
+      ctx.stroke();
+    }
+    /* sunlit rim along the canyon lip */
+    ctx.strokeStyle = "rgba(255,220,160,.75)"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(lipTop, HORIZON + 6);
+    ctx.lineTo(lipBot, H); ctx.stroke();
+  }
+  /* valley floor between the walls, lighter than the rock */
+  ctx.fillStyle = "rgba(222,164,106,.55)"; ctx.beginPath();
+  ctx.moveTo(cx - 205, HORIZON + 6); ctx.lineTo(cx + 205, HORIZON + 6);
+  ctx.lineTo(cx + 470, H); ctx.lineTo(cx - 470, H);
+  ctx.closePath(); ctx.fill();
+  /* the river, a bright ribbon snaking down the canyon floor */
+  ctx.lineCap = "round";
+  for (const [wdt, col] of [[1.5, "#2e7fa8"], [1.0, "#4db3d9"], [0.42, "#bdeaf7"]]) {
+    ctx.strokeStyle = col;
+    let prev = null;
+    for (let z = 235; z >= 6; z -= 7) {
+      const rx = Math.sin((z + S.dist) * 0.021) * 1.5;
+      const p = project(rx, 0, z);
+      if (prev) {
+        ctx.lineWidth = Math.min(96, Math.max(1, wdt * p.s * 0.5));
+        ctx.beginPath(); ctx.moveTo(prev.x, prev.y);
+        ctx.lineTo(p.x, p.y); ctx.stroke();
+      }
+      prev = p;
+    }
+  }
+  /* ground speed stripes */
+  ctx.strokeStyle = "rgba(70,40,26,.35)"; ctx.lineWidth = 2;
+  for (let i = 0; i < 16; i++) {
+    const z = 8 + ((i * 15 + (S.dist % 15)) % 230);
+    const a = project(-4.6, 0, z), b = project(4.6, 0, z);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+}
+function drawObject(o) {
+  const p = project(o.x, o.y, o.z);
+  if (p.x < -260 || p.x > W + 260 || p.y < -260 || p.y > H + 260) return;
+  if (o.kind === "cloud") {
+    ctx.fillStyle = "rgba(255,255,255,.88)";
+    const r = o.r * p.s * 0.55;
+    for (const [dx, dy, rr] of [[0, 0, 1], [-0.8, 0.18, 0.66], [0.8, 0.16, 0.72],
+                                [-0.35, -0.3, 0.6], [0.4, -0.26, 0.55]]) {
+      ctx.beginPath();
+      ctx.ellipse(p.x + dx * r, p.y + dy * r, rr * r, rr * r * 0.52, 0, 0, 7);
+      ctx.fill();
+    }
+    ctx.fillStyle = "rgba(180,205,235,.5)";
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y + r * 0.34, r * 1.25, r * 0.3, 0, 0, 7); ctx.fill();
+  } else if (o.kind === "ring") {
+    const r = o.r * p.s;
+    const pulse = 1 + 0.05 * Math.sin(S.t * 6 + o.spin);
+    ctx.save(); ctx.translate(p.x, p.y); ctx.scale(pulse, pulse * 0.92);
+    ctx.shadowColor = "rgba(255,190,60,.9)"; ctx.shadowBlur = Math.min(34, r * 0.4);
+    ctx.strokeStyle = "#ffb703"; ctx.lineWidth = Math.max(2, r * 0.13);
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "#fff3c4"; ctx.lineWidth = Math.max(1, r * 0.045);
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.stroke();
+    /* courier chevrons pointing through the ring */
+    ctx.fillStyle = "rgba(255,243,196,.92)";
+    for (let i = 0; i < 4; i++) {
+      const a = o.spin + S.t * 1.6 + i * Math.PI / 2;
+      const cx = Math.cos(a) * r, cy = Math.sin(a) * r;
+      ctx.save(); ctx.translate(cx, cy); ctx.rotate(a + Math.PI / 2);
+      const s = Math.max(3, r * 0.16);
+      ctx.beginPath(); ctx.moveTo(0, -s); ctx.lineTo(s * 0.7, s * 0.6);
+      ctx.lineTo(-s * 0.7, s * 0.6); ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  } else if (o.kind === "spire") {
+    const base = project(o.x, 0, o.z), top = project(o.x, o.h, o.z);
+    const wdt = 0.85 * p.s;
+    const g = ctx.createLinearGradient(base.x - wdt, 0, base.x + wdt, 0);
+    g.addColorStop(0, "#5d3a2c"); g.addColorStop(0.5, "#96604a");
+    g.addColorStop(1, "#4c2f24");
+    ctx.fillStyle = g; ctx.beginPath();
+    ctx.moveTo(base.x - wdt, base.y);
+    ctx.lineTo(top.x - wdt * 0.16, top.y + (base.y - top.y) * 0.12);
+    ctx.lineTo(top.x, top.y);
+    ctx.lineTo(top.x + wdt * 0.2, top.y + (base.y - top.y) * 0.16);
+    ctx.lineTo(base.x + wdt, base.y); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = "rgba(255,205,150,.4)"; ctx.lineWidth = Math.max(1, p.s * 0.02);
+    for (let k = 1; k < 4; k++) {
+      const yy = lerp(base.y, top.y, k / 4), ww = wdt * (1 - k / 5);
+      ctx.beginPath(); ctx.moveTo(base.x - ww, yy);
+      ctx.lineTo(base.x + ww, yy - p.s * 0.03); ctx.stroke();
+    }
+  } else if (o.kind === "balloon") {
+    const r = o.r * p.s;
+    const bob = Math.sin(S.t * 2 + o.wob) * r * 0.08;
+    ctx.save(); ctx.translate(p.x, p.y + bob);
+    for (let i = -2; i <= 2; i++) {
+      ctx.fillStyle = i % 2 ? "#e63946" : "#f4f1de";
+      ctx.beginPath();
+      ctx.ellipse(i * r * 0.34, 0, r * 0.36, r, 0, 0, 7); ctx.fill();
+    }
+    ctx.strokeStyle = "rgba(60,40,30,.8)"; ctx.lineWidth = Math.max(1, r * 0.04);
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.5, r * 0.8); ctx.lineTo(-r * 0.28, r * 1.45);
+    ctx.moveTo(r * 0.5, r * 0.8); ctx.lineTo(r * 0.28, r * 1.45); ctx.stroke();
+    ctx.fillStyle = "#8a5a33";
+    ctx.fillRect(-r * 0.34, r * 1.45, r * 0.68, r * 0.5);
+    ctx.fillStyle = "rgba(255,255,255,.55)";
+    ctx.beginPath(); ctx.ellipse(-r * 0.4, -r * 0.42, r * 0.22, r * 0.4, -0.5, 0, 7);
+    ctx.fill(); ctx.restore();
+  }
+}
+function drawPlane() {
+  const px = W / 2 + plane.x * 92;
+  const py = 512 - plane.y * 150 + Math.sin(S.t * 9) * 3;
+  ctx.save(); ctx.translate(px, py);
+  ctx.rotate(plane.bank + S.roll);
+  ctx.scale(1, 1 - Math.abs(plane.pitch) * 0.25);
+  /* shadow blob on the canyon floor */
+  ctx.restore();
+  ctx.fillStyle = "rgba(40,20,14,.32)";
+  ctx.beginPath();
+  ctx.ellipse(px + 26, 668 - plane.y * 26, 120 - plane.y * 34, 15, 0, 0, 7);
+  ctx.fill();
+  ctx.save(); ctx.translate(px, py);
+  ctx.rotate(plane.bank + S.roll);
+  /* tailplane + fin */
+  ctx.fillStyle = "#b02334";
+  ctx.beginPath(); ctx.moveTo(-128, 26); ctx.lineTo(-196, 62);
+  ctx.lineTo(-188, 82); ctx.lineTo(-112, 52); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(128, 26); ctx.lineTo(196, 62);
+  ctx.lineTo(188, 82); ctx.lineTo(112, 52); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#d62839";
+  ctx.beginPath(); ctx.moveTo(-16, 8); ctx.lineTo(0, -78);
+  ctx.lineTo(20, 10); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#ffd166";
+  ctx.beginPath(); ctx.moveTo(-7, -34); ctx.lineTo(2, -72);
+  ctx.lineTo(11, -32); ctx.closePath(); ctx.fill();
+  /* main wings with cream tips and roundels */
+  for (const side of [-1, 1]) {
+    const g = ctx.createLinearGradient(0, 0, side * 300, 60);
+    g.addColorStop(0, "#e63946"); g.addColorStop(0.78, "#c1273a");
+    g.addColorStop(0.79, "#f4f1de"); g.addColorStop(1, "#e8dfc8");
+    ctx.fillStyle = g; ctx.beginPath();
+    ctx.moveTo(side * 34, 6); ctx.lineTo(side * 308, 58);
+    ctx.lineTo(side * 298, 88); ctx.lineTo(side * 40, 44);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#1d3557";
+    ctx.beginPath(); ctx.arc(side * 212, 56, 19, 0, 7); ctx.fill();
+    ctx.fillStyle = "#ffd166";
+    ctx.beginPath(); ctx.arc(side * 212, 56, 9, 0, 7); ctx.fill();
+  }
+  /* fuselage */
+  const fg = ctx.createLinearGradient(-46, 0, 46, 0);
+  fg.addColorStop(0, "#9e1b30"); fg.addColorStop(0.5, "#f0564f");
+  fg.addColorStop(1, "#9e1b30");
+  ctx.fillStyle = fg;
+  ctx.beginPath(); ctx.ellipse(0, 26, 47, 96, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#f4f1de";
+  ctx.beginPath(); ctx.ellipse(0, 66, 47, 30, 0, 0, Math.PI); ctx.fill();
+  /* canopy with a tiny pilot */
+  const cg = ctx.createLinearGradient(-30, -66, 30, 6);
+  cg.addColorStop(0, "#cdeffb"); cg.addColorStop(1, "#4d96c4");
+  ctx.fillStyle = cg;
+  ctx.beginPath(); ctx.ellipse(0, -30, 31, 46, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#f2c094";
+  ctx.beginPath(); ctx.arc(0, -34, 15, 0, 7); ctx.fill();
+  ctx.fillStyle = "#6b4423";
+  ctx.beginPath(); ctx.arc(0, -40, 15, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = "#263238"; ctx.fillRect(-15, -38, 30, 7);
+  ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(-9, -48, 17, 3.6, 5.1); ctx.stroke();
+  /* spinning prop disc at the nose (bottom of frame, chase view) */
+  ctx.fillStyle = "rgba(30,30,40,.20)";
+  ctx.beginPath(); ctx.ellipse(0, 118, 118, 17, 0, 0, 7); ctx.fill();
+  ctx.strokeStyle = "rgba(30,30,40,.5)"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.ellipse(0, 118, 118, 17, 0, 0, 7); ctx.stroke();
+  ctx.fillStyle = "#ffd166";
+  ctx.beginPath(); ctx.arc(0, 112, 13, 0, 7); ctx.fill();
+  ctx.restore();
+  /* exhaust puffs */
+  if (S.mode === "play" && rnd() < 0.55)
+    particles.push({ x: px - 30, y: py + 104, vx: -26 - rnd() * 30,
+                     vy: 66 + rnd() * 40, life: 0.55, color: "rgba(255,255,255,.75)",
+                     r: 4 + rnd() * 6 });
+}
+function hud() {
+  ctx.textBaseline = "middle";
+  /* top-left: score block */
+  ctx.fillStyle = "rgba(10,16,38,.62)";
+  ctx.beginPath(); ctx.roundRect(18, 16, 300, 104, 14); ctx.fill();
+  ctx.strokeStyle = "rgba(255,209,102,.65)"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#ffd166"; ctx.font = "700 30px 'Trebuchet MS',sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("SCORE " + Math.floor(S.score), 38, 46);
+  ctx.fillStyle = "#eaf6ff"; ctx.font = "600 21px 'Trebuchet MS',sans-serif";
+  ctx.fillText("Rings " + S.rings + "/" + S.ringGoal + "  Lv " + S.level, 38, 82);
+  ctx.fillText("Hull " + "♥".repeat(Math.max(0, S.hull)) +
+               "♡".repeat(Math.max(0, 3 - S.hull)), 208, 82);
+  /* ring progress pips */
+  for (let i = 0; i < S.ringGoal; i++) {
+    ctx.fillStyle = i < S.rings ? "#ffd166" : "rgba(255,255,255,.28)";
+    ctx.beginPath(); ctx.arc(38 + i * 15, 106, 5, 0, 7); ctx.fill();
+  }
+  /* top-right: flight instruments */
+  const alt = Math.round(plane.y * 2400 + 320);
+  const spd = Math.round(plane.speed * 148);
+  const hdg = ((Math.round(plane.x * 14 + S.dist * 0.12) % 360) + 360) % 360;
+  ctx.fillStyle = "rgba(10,16,38,.62)";
+  ctx.beginPath(); ctx.roundRect(W - 318, 16, 300, 104, 14); ctx.fill();
+  ctx.strokeStyle = "rgba(126,200,227,.7)"; ctx.stroke();
+  ctx.fillStyle = "#eaf6ff"; ctx.font = "700 23px 'Trebuchet MS',sans-serif";
+  ctx.fillText("ALT " + alt + " ft", W - 296, 44);
+  ctx.fillText("SPD " + spd + " kt", W - 296, 76);
+  ctx.fillText("HDG " + String(hdg).padStart(3, "0") + "°", W - 296, 106);
+  /* altimeter dial */
+  const cx = W - 74, cy = 68;
+  ctx.fillStyle = "#101a36"; ctx.beginPath(); ctx.arc(cx, cy, 42, 0, 7); ctx.fill();
+  ctx.strokeStyle = "#eaf6ff"; ctx.lineWidth = 3; ctx.stroke();
+  for (let i = 0; i < 10; i++) {
+    const a = i / 10 * Math.PI * 2 - Math.PI / 2;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * 33, cy + Math.sin(a) * 33);
+    ctx.lineTo(cx + Math.cos(a) * 39, cy + Math.sin(a) * 39); ctx.stroke();
+  }
+  const na = (alt % 1000) / 1000 * Math.PI * 2 - Math.PI / 2;
+  ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 4; ctx.beginPath();
+  ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(na) * 32, cy + Math.sin(na) * 32);
+  ctx.stroke();
+  /* compass strip across the top centre */
+  ctx.fillStyle = "rgba(10,16,38,.5)";
+  ctx.beginPath(); ctx.roundRect(W / 2 - 170, 16, 340, 40, 10); ctx.fill();
+  ctx.font = "700 19px 'Trebuchet MS',sans-serif"; ctx.textAlign = "center";
+  const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+  for (let i = -4; i <= 4; i++) {
+    const d = ((Math.round(hdg / 45) + i) % 8 + 8) % 8;
+    ctx.fillStyle = i === 0 ? "#ffd166" : "rgba(234,246,255,.75)";
+    ctx.fillText(dirs[d], W / 2 + i * 42, 37);
+  }
+  ctx.fillStyle = "#ffd166";
+  ctx.beginPath(); ctx.moveTo(W / 2 - 8, 58); ctx.lineTo(W / 2 + 8, 58);
+  ctx.lineTo(W / 2, 70); ctx.closePath(); ctx.fill();
+  /* centre message */
+  if (S.msgT > 0 && S.mode === "play") {
+    ctx.globalAlpha = clamp(S.msgT, 0, 1);
+    ctx.font = "800 38px 'Trebuchet MS',sans-serif";
+    ctx.fillStyle = "rgba(10,16,38,.55)";
+    const wdt = ctx.measureText(S.msg).width + 56;
+    ctx.beginPath(); ctx.roundRect(W / 2 - wdt / 2, 128, wdt, 58, 29); ctx.fill();
+    ctx.fillStyle = "#fff3c4"; ctx.fillText(S.msg, W / 2, 158);
+    ctx.globalAlpha = 1;
+  }
+  if (S.paused && S.mode === "play") {
+    ctx.fillStyle = "rgba(6,10,28,.55)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff"; ctx.font = "800 54px 'Trebuchet MS',sans-serif";
+    ctx.fillText("PAUSED — P to resume", W / 2, H / 2);
+  }
+  ctx.textAlign = "left";
+}
+function panel(title, lines, accent) {
+  ctx.fillStyle = "rgba(6,10,28,.48)"; ctx.fillRect(0, 0, W, H);
+  const bw = 760, bh = 430, bx = (W - bw) / 2, by = (H - bh) / 2 - 16;
+  ctx.fillStyle = "rgba(13,22,52,.92)";
+  ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 26); ctx.fill();
+  ctx.strokeStyle = accent; ctx.lineWidth = 4; ctx.stroke();
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = accent;
+  ctx.font = "900 " + (title.length > 14 ? 56 : 72) + "px 'Trebuchet MS',sans-serif";
+  ctx.fillText(title, W / 2, by + 84);
+  ctx.fillStyle = "#eaf6ff"; ctx.font = "600 27px 'Trebuchet MS',sans-serif";
+  lines.forEach((line, i) => ctx.fillText(line, W / 2, by + 168 + i * 44));
+  ctx.textAlign = "left";
+}
+function draw() {
+  ctx.save();
+  if (S.shake > 0)
+    ctx.translate((rnd() - 0.5) * S.shake, (rnd() - 0.5) * S.shake);
+  sky(); ground();
+  const sorted = [...objects].sort((a, b) => b.z - a.z);
+  for (const o of sorted) if (o.z > 3) drawObject(o);
+  drawPlane();
+  for (const p of particles) {
+    ctx.globalAlpha = clamp(p.life, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  if (S.flash > 0) {
+    ctx.fillStyle = "rgba(230,57,70," + (S.flash * 0.34) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  hud();
+  if (S.mode === "title") {
+    panel("RING RUNNER", [
+      "Canyon Courier — thread " + S.ringGoal + " golden rings down the river canyon.",
+      "Steer: ← → ↑ ↓ / WASD, or drag with mouse or finger.",
+      "Shift boosts · Space barrel-rolls through trouble · P pauses.",
+      "Dodge rock spires and balloons — three hull hits ends the run.",
+      S.best ? "Best score: " + S.best : "First flight? The canyon is kind. Mostly.",
+      "Press Enter or tap to take off ✈",
+    ], "#ffd166");
+  } else if (S.mode === "over") {
+    panel("DOWN IN THE CANYON", [
+      "The little red plane gives the river a new landmark.",
+      "Rings threaded: " + S.rings + " / " + S.ringGoal +
+        "    Distance: " + Math.round(S.dist) + " m",
+      "Score: " + S.score + "    Best: " + S.best,
+      "Press Enter to fly again",
+    ], "#ff8fa3");
+  } else if (S.mode === "win") {
+    panel("DELIVERY COMPLETE!", [
+      "All " + S.ringGoal + " courier rings threaded — parcel delivered in style.",
+      "Hull bonus included. Distance: " + Math.round(S.dist) + " m",
+      "Score: " + S.score + "    Best: " + S.best,
+      "Press Enter to fly the canyon again",
+    ], "#8ce8b0");
+  }
+}
+
+/* ---------------- main loop + screenshot scenes ---------------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  step(dt); draw();
+  requestAnimationFrame(frame);
+}
+if (SHOT === "play" || SHOT === "end") {
+  reset();
+  /* fly a scripted stretch so the shot shows rings, spires and HUD live */
+  for (let i = 0; i < 260; i++) {
+    plane.x = Math.sin(i * 0.045) * 1.5;
+    plane.y = 0.45 + Math.sin(i * 0.07) * 0.2;
+    plane.vx = Math.cos(i * 0.045) * 0.9;
+    step(1 / 60);
+  }
+  objects.push({kind:"ring",z:30,x:plane.x+0.4,y:0.52,r:0.62,passed:false,spin:1});
+  objects.push({kind:"ring",z:72,x:-1.2,y:0.62,r:0.62,passed:false,spin:3});
+  objects.push({kind:"balloon",z:56,x:2.1,y:0.66,r:0.34,passed:false,wob:2});
+  objects.push({kind:"spire",z:46,x:-2.4,y:0,h:0.62,passed:false,wob:1});
+  plane.bank = -0.28;
+  S.rings = Math.max(S.rings, 7); S.score = Math.max(S.score, 1840);
+  S.msg = "Ring 7 / " + S.ringGoal + "  +150"; S.msgT = 2;
+  if (SHOT === "end") { S.mode = "win"; S.rings = S.ringGoal; S.score = 4210;
+    S.best = Math.max(S.best, 4210); S.dist = 2480; }
+  draw();
+} else if (SHOT === "start") {
+  reset(); S.mode = "title";
+  for (let i = 0; i < 40; i++) step(1 / 60);
+  draw();
+} else {
+  reset(); S.mode = "title";
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
